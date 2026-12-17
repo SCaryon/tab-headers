@@ -1,279 +1,463 @@
-const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+import {
+  COLORS, DEFAULT_COLOR, blankRow, cleanRows, effective, emptyConfig,
+  fillField, isSensitive, isValid, lower, originOf, reusable, sameHeaders
+} from "./shared.js";
 
-let currentTabId = null;
-let otherTabsCache = [];
-let state = {
-  enabled: true,
-  headers: []
-};
-let saveTimer = null;
-let isSaving = false;
-let needsResave = false;
+const $ = id => document.getElementById(id);
+let tab;
+let config = emptyConfig();
+let data = {bindings:[], profiles:[], history:[]};
+let view = "profiles";
+let field = "";
+let editing = null;
+let undo = null;
+let revision = 0;
+let dirty = false;
 
-const tabMetaEl = document.getElementById("tabMeta");
-const tabEnabledEl = document.getElementById("tabEnabled");
-const mainEl = document.querySelector(".main");
-const headerListEl = document.getElementById("headerList");
-const addBtn = document.getElementById("addBtn");
-const clearBtn = document.getElementById("clearBtn");
-const copyWrapper = document.getElementById("copyWrapper");
-const copyFromSelect = document.getElementById("copyFromSelect");
-const statusBarEl = document.getElementById("statusBar");
-
-function isValidKey(key) {
-  const trimmed = key.trim();
-  return trimmed === "" || HEADER_NAME_RE.test(trimmed);
+function node(tag, css, text) {
+  const el = document.createElement(tag);
+  if (css) el.className = css;
+  if (text !== undefined) el.textContent = text;
+  return el;
 }
 
-function setStatus(text, type = "normal") {
-  statusBarEl.textContent = text;
-  statusBarEl.className = "status-bar";
-  if (type === "active") statusBarEl.classList.add("active");
-  if (type === "warn") statusBarEl.classList.add("warn");
+function action(title, css, fn) {
+  const btn = node("button", css, title);
+  btn.type = "button";
+  btn.addEventListener("click", fn);
+  return btn;
 }
 
-function renderList() {
-  mainEl.classList.toggle("disabled", !state.enabled);
-  headerListEl.innerHTML = "";
+function dot(color) {
+  const el = node("span", "dot");
+  el.style.backgroundColor = color;
+  return el;
+}
 
-  if (state.headers.length === 0) {
-    state.headers.push({ enabled: true, key: "", value: "" });
-  }
+function status(message, css = "") {
+  $("status").className = css;
+  $("status").textContent = message;
+}
 
-  state.headers.forEach((item, index) => {
-    const row = document.createElement("div");
-    row.className = "header-row";
+async function send(type, payload = {}) {
+  const res = await chrome.runtime.sendMessage({type, tabId:tab.id, ...payload});
+  if (!res?.ok) throw new Error(res?.error || "无法连接扩展，请重新打开弹窗");
+  return res;
+}
 
-    const check = document.createElement("input");
+function bindings() {
+  const others = data.bindings.filter(t => t.id !== tab.id);
+  const headers = effective(config.headers);
+  const current = { ...tab, headers, origin:originOf(tab.url), enabled:config.enabled, profile:config.profile };
+  return headers.length ? [current,...others] : others;
+}
+
+function renderSummary() {
+  const rows = effective(config.headers);
+  const invalid = config.headers.filter(r => r.enabled && (r.key.trim() || r.value) && !isValid(r)).length;
+  const name = config.profile?.name || (rows.length ? "自定义" : "未绑定");
+  const summary = !config.enabled ? "已暂停" : rows.length ? rows.length + " 条生效" : "输入后自动生效";
+  const title = node("strong", "ellipsis", name);
+  title.title = name;
+  const tag = node("span", "sub", summary);
+  if (rows.length && config.enabled) tag.classList.add("ok");
+  $("current").replaceChildren(dot(config.profile?.color || (rows.length ? DEFAULT_COLOR : "")), title, tag);
+  $("enabled").checked = config.enabled;
+  $("toggleText").textContent = config.enabled ? "本页开启" : "已暂停";
+  $("undo").hidden = !undo;
+  $("clear").disabled = !cleanRows(config.headers).length;
+  $("create").disabled = tab.incognito || !reusable(config.headers).length || invalid > 0;
+  $("reload").disabled = !originOf(tab.url) || invalid > 0;
+  if (invalid) status(`${invalid} 条无效，未加入规则。请检查 Header Key 或 Value`, "warning");
+  else if (config.headers.some(isSensitive)) status("敏感值已遮挡，仅当前页使用，不保存到组合、历史或跨页复制。");
+  else if (!config.enabled) status("本页已暂停，恢复后才会附加请求头。");
+  else if (rows.length) status("仅当前标签页生效 · 同名字段以最后一条已勾选的值为准", "ok");
+  else status("新标签页默认不绑定 · 可选择常用组合或从其他页面复制");
+}
+
+function renderRows() {
+  if (!config.headers.length) config.headers.push(blankRow());
+  $("rows").replaceChildren();
+  for (const [i,row] of config.headers.entries()) {
+    const line = node("div","columns");
+    const check = node("input");
     check.type = "checkbox";
-    check.className = "row-check";
-    check.checked = item.enabled !== false;
-    check.addEventListener("change", () => {
-      state.headers[index].enabled = check.checked;
-      scheduleSave(0);
-    });
-
-    const keyInput = document.createElement("input");
-    keyInput.type = "text";
-    keyInput.className = "row-input";
-    keyInput.placeholder = "如 X-Lane";
-    keyInput.value = item.key || "";
-    keyInput.spellcheck = false;
-    if (!isValidKey(keyInput.value)) {
-      keyInput.classList.add("invalid");
+    check.checked = row.enabled;
+    check.setAttribute("aria-label", "启用第 " + (i+1) + " 条请求头");
+    const key = node("input");
+    const value = node("input");
+    for (const input of [key,value]) {
+      input.type = "text";
+      input.spellcheck = false;
+      input.autocomplete = "off";
+      input.setAttribute("aria-label", (input === key ? "Header Key " : "Header Value ") + (i+1));
     }
-    keyInput.addEventListener("input", () => {
-      state.headers[index].key = keyInput.value;
-      keyInput.classList.toggle("invalid", !isValidKey(keyInput.value));
-      scheduleSave(80);
-    });
-    keyInput.addEventListener("blur", flushPendingSave);
-    keyInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        valInput.focus();
-      }
-    });
-
-    const valInput = document.createElement("input");
-    valInput.type = "text";
-    valInput.className = "row-input";
-    valInput.placeholder = "Value";
-    valInput.value = item.value || "";
-    valInput.spellcheck = false;
-    valInput.addEventListener("input", () => {
-      state.headers[index].value = valInput.value;
-      scheduleSave(80);
-    });
-    valInput.addEventListener("blur", flushPendingSave);
-    valInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && index === state.headers.length - 1) {
-        addRow(true);
-      }
-    });
-
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.className = "row-del";
-    delBtn.title = "删除此行";
-    delBtn.textContent = "×";
-    delBtn.addEventListener("click", () => {
-      state.headers.splice(index, 1);
-      renderList();
-      scheduleSave(0);
-    });
-
-    row.append(check, keyInput, valInput, delBtn);
-    headerListEl.appendChild(row);
-  });
-}
-
-function addRow(focusNew = false) {
-  state.headers.push({ enabled: true, key: "", value: "" });
-  renderList();
-  if (focusNew) {
-    const inputs = headerListEl.querySelectorAll(".header-row:last-child .row-input");
-    if (inputs[0]) inputs[0].focus();
-  }
-}
-
-function scheduleSave(delayMs = 100) {
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-  if (delayMs <= 0) {
-    saveNow();
-    return;
-  }
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    saveNow();
-  }, delayMs);
-}
-
-async function saveNow() {
-  if (currentTabId === null) return;
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-  if (isSaving) {
-    needsResave = true;
-    return;
-  }
-
-  isSaving = true;
-  try {
-    const snapshot = {
-      enabled: state.enabled,
-      headers: state.headers.map((h) => ({ ...h }))
+    key.placeholder = "如 X-Lane";
+    value.placeholder = "Value";
+    key.value = row.key;
+    value.value = row.value;
+    function validate() {
+      const type = isSensitive(row) ? "password" : "text";
+      if (value.type !== type) value.type = type;
+      value.autocomplete = type === "password" ? "new-password" : "off";
+      key.classList.toggle("invalid", !!(row.key.trim() || row.value) && !isValid(row));
+      line.classList.toggle("inactive", !row.enabled);
+    }
+    validate();
+    check.onchange = () => {
+      const next = structuredClone(config);
+      next.headers[i].enabled = check.checked;
+      delete next.profile;
+      apply(next);
     };
-    const res = await chrome.runtime.sendMessage({
-      type: "SAVE_TAB_CONFIG",
-      tabId: currentTabId,
-      config: snapshot
+    key.oninput = value.oninput = () => {
+      row.key = key.value;
+      row.value = value.value;
+      delete config.profile;
+      undo = null;
+      validate();
+      dirty = true;
+      saveEdit();
+    };
+    key.onchange = value.onchange = finishEdit;
+    key.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) value.focus(); };
+    value.onkeydown = e => {
+      if (e.key === "Enter" && !e.isComposing && i === config.headers.length - 1) addRow();
+    };
+    const remove = action("×", "remove", () => {
+      const headers = config.headers.filter((_,index) => index !== i);
+      apply({ enabled:config.enabled, headers });
     });
+    remove.setAttribute("aria-label","删除第 " + (i+1) + " 条请求头");
+    line.append(check,key,value,remove);
+    $("rows").append(line);
+  }
+}
 
-    if (!res?.ok) {
-      setStatus(`应用失败：${res?.error || "未知错误"}`, "warn");
-      return;
-    }
+function addRow() {
+  finishEdit();
+  config.headers.push(blankRow());
+  renderRows();
+  $("rows").lastElementChild.children[1].focus();
+}
 
-    if (res.invalidCount > 0) {
-      setStatus(`有 ${res.invalidCount} 条非法 Header Key（仅支持英文/数字/连字符等标准字符），已生效 ${res.activeCount} 条`, "warn");
-    } else if (!snapshot.enabled) {
-      setStatus("已暂停：当前标签页未附加自定义 Header");
-    } else if (res.activeCount > 0) {
-      setStatus(`仅当前标签页生效 · 已注入 ${res.activeCount} 条请求 Header`, "active");
-    } else {
-      setStatus("未配置有效 Header · 输入 Key 和 Value 后自动生效");
+async function saveEdit() {
+  // Dispatch immediately, even when the user closes the popup between edits.
+  const stamp = ++revision;
+  try {
+    await send("save",{ config, final:false });
+    if (stamp !== revision) return;
+    renderSummary();
+    renderLibrary();
+  } catch (error) {
+    if (stamp === revision) status(error.message,"warning");
+  }
+}
+
+function finishEdit() {
+  if (!dirty) return;
+  dirty = false;
+  const stamp = revision;
+  send("remember").then(result => {
+    // Do not remove an action button on blur before its click is delivered.
+    if (stamp === revision) data = result;
+  }).catch(err => status(err.message,"warning"));
+}
+window.addEventListener("pagehide",finishEdit);
+document.addEventListener("visibilitychange", () => { if (document.hidden) finishEdit(); });
+
+function accept(result) {
+  data = result;
+  config = structuredClone(result.config);
+  renderRows();
+  renderSummary();
+  renderLibrary();
+}
+
+async function apply(next, {reload=false, message="", restore=false} = {}) {
+  const stamp = ++revision;
+  dirty = false;
+  const previous = structuredClone(config);
+  try {
+    const result = await send("save", {config:next, final:true, reload});
+    if (stamp !== revision) return;
+    if (restore) undo = null;
+    else if (!reload) undo = previous;
+    accept(result);
+    if (message) status(message, "ok");
+  } catch (error) {
+    if (stamp === revision) {
+      renderRows();
+      renderSummary();
+      status(error.message, "warning");
     }
+  }
+}
+
+function printRows(parent, rows) {
+  for (const row of rows) {
+    const pair = node("div","pair");
+    const display = row.hidden || isSensitive(row) ? "••••••" : row.value || "（空值）";
+    pair.append(node("span","key",row.key),node("span","value",display));
+    parent.append(pair);
+  }
+}
+
+function empty(title, hint) {
+  const block = node("div","empty");
+  block.append(node("strong","",title),node("span","sub",hint));
+  $("library").append(block);
+  return block;
+}
+
+function item(name, subtitle, color, rows) {
+  const line = node("article","item");
+  const info = node("div","grow");
+  const label = node("div","bar label");
+  const primary = node("span","ellipsis",name);
+  primary.title = name;
+  label.append(dot(color), primary, node("span","sub",subtitle));
+  info.append(label);
+  printRows(info,rows);
+  const controls = node("div","group");
+  line.append(info,controls);
+  $("library").append(line);
+  return controls;
+}
+
+function sameProfile(target, profile) {
+  return target.profile?.id === profile.id && target.profile.name === profile.name &&
+    target.profile.color === profile.color && sameHeaders(target.headers, profile.headers);
+}
+
+function showProfiles(list) {
+  if (!data.profiles.length) {
+    const block = empty("还没有常用组合", "填好本页 Header 后点「存为组合」，关页后仍可复用。");
+    if (list.some(t => t.id !== tab.id)) {
+      block.append(action("从其他标签页复制 →","link",()=>switchView("bindings")));
+    }
+    return;
+  }
+  for (const profile of data.profiles) {
+    const bound = list.filter(t => sameProfile(t,profile));
+    const here = bound.some(t => t.id === tab.id && t.enabled);
+    const meta = {id:profile.id,name:profile.name,color:profile.color};
+    const use = reload => apply({enabled:true,headers:profile.headers,profile:meta},
+      {reload,message:"已应用「"+profile.name+"」 · 本页独立生效"});
+    const label = bound.length ? "已绑定 "+bound.length+" 页" : "暂无绑定";
+    const controls = item(profile.name,label,profile.color,profile.headers);
+    controls.append(here ? node("span","live","✓ 本页") : action("应用","apply",()=>use(false)));
+    if (originOf(tab.url)) controls.append(action("应用并刷新","link",()=>use(true)));
+    controls.append(action("编辑","tiny quiet",()=>openProfile(profile)),
+      action("删除","tiny quiet",()=>ask("删除组合「"+profile.name+"」？","仅删除本机保存的组合，已绑定的页面继续使用各自的副本。","删除",() =>
+        mutate("deleteProfile",{id:profile.id},"已删除组合，已打开的标签页未受影响"))));
+  }
+}
+
+function showBindings(list) {
+  if (!list.length) return empty("暂无绑定","已配置请求头的标签页会显示在这里，包括已暂停的页面。");
+  for (const source of list) {
+    const here = source.id === tab.id;
+    const host = source.origin ? new URL(source.origin).host : "浏览器页面";
+    const name = (here ? "本页 · " : "") + (source.profile?.name || source.title || host);
+    const subtitle = (source.enabled ? "生效中" : "已暂停") + " · #" + source.id;
+    const controls = item(name,subtitle,source.profile?.color || DEFAULT_COLOR,source.headers);
+    const info = controls.previousElementSibling;
+    const detail = node("div","sub ellipsis",host + (source.profile ? " · " + source.title : ""));
+    detail.title = detail.textContent;
+    info.children[0].after(detail);
+    if (here) {
+      controls.append(action("解除","tiny quiet",()=>apply(emptyConfig())));
+      continue;
+    }
+    const headers = source.headers.filter(r => !r.hidden && !isSensitive(r));
+    const omitted = headers.length !== source.headers.length;
+    if (omitted) info.append(node("div","sub","复制时跳过敏感字段"));
+    if (headers.length) {
+      controls.append(action(omitted ? "复制可用项" : "复制整组","apply",() => {
+        const next = {enabled:true,headers};
+        if (!omitted && source.profile) next.profile = source.profile;
+        apply(next,{message:"已复制到本页 · 修改不会影响来源页"});
+      }));
+    }
+    controls.append(action("跳转","link",async()=>{
+      try { await send("focus",{targetId:source.id}); window.close(); }
+      catch (err) { status(err.message,"warning"); }
+    }),action("解除","tiny quiet",()=>ask("解除其他标签页的绑定？",host+" · #"+source.id+" 的本页配置将被清除。常用组合不变。","解除",
+      ()=>mutate("unbind",{targetId:source.id},"已解除目标页绑定"))));
+  }
+}
+
+function fields(list) {
+  const groups = new Map();
+  function collect(row, source, stored=false) {
+    if (row.hidden || isSensitive(row) || !row.value) return;
+    const k = lower(row.key);
+    if (!groups.has(k)) groups.set(k,new Map());
+    const group = groups.get(k);
+    if (!group.has(row.value)) group.set(row.value,{key:row.key,value:row.value,labels:new Set()});
+    const entry = group.get(row.value);
+    if (source) entry.labels.add(source);
+    if (stored) entry.stored = true;
+  }
+  const origin = originOf(tab.url);
+  for (const source of list) {
+    if (!origin || source.origin !== origin) continue;
+    for (const row of source.headers) collect(row, source.id === tab.id ? "本页" : "#"+source.id);
+  }
+  for (const row of data.history) collect(row,"",true);
+  for (const profile of data.profiles) {
+    for (const row of profile.headers) collect(row,profile.name);
+  }
+  return groups;
+}
+
+function showFields(groups) {
+  if (!groups.size) return empty("暂无可复用字段","这里展示同站点的可用值、近期泳道和常用组合中的非敏感字段。");
+  if (!groups.has(field)) field = groups.keys().next().value;
+  const chips = node("div","chips");
+  for (const [key, group] of groups) {
+    const chip = action(group.values().next().value.key,"",()=>{field=key;renderLibrary();});
+    chip.setAttribute("aria-pressed",String(field === key));
+    chips.append(chip);
+  }
+  $("library").append(chips);
+  for (const row of groups.get(field).values()) {
+    const line = node("article","item");
+    const content = node("div","grow");
+    const from = [...row.labels];
+    if (row.stored) from.push("同站最近使用");
+    content.append(node("div","code",row.value), node("div","sub ellipsis",from.join(" · ")));
+    line.append(content);
+    if (row.stored) {
+      line.append(action("忘记","tiny quiet",()=>mutate("forget",{key:row.key,value:row.value},
+        "已移除这条历史，正在使用或存为组合的值仍可选择")));
+    }
+    const here = effective(config.headers).some(r=>lower(r.key)===field && r.value===row.value);
+    line.append(here && config.enabled ? node("span","live","✓ 本页") : action("填入","apply",()=>{
+      apply({enabled:true, headers:fillField(config.headers,row)}, {message:"已替换 "+row.key+"，其他字段保持不变"});
+    }));
+    $("library").append(line);
+  }
+}
+
+function switchView(name) {
+  view = name;
+  $("library").scrollTop = 0;
+  renderLibrary();
+}
+
+function renderLibrary() {
+  const list = bindings();
+  const groups = fields(list);
+  const totals = {profiles:data.profiles.length, bindings:list.length, fields:groups.size};
+  for (const btn of $("views").children) {
+    btn.setAttribute("aria-pressed",String(btn.dataset.view === view));
+    btn.querySelector("span").textContent = totals[btn.dataset.view];
+  }
+  const scroll = $("library").scrollTop;
+  $("library").replaceChildren();
+  if (view === "profiles") showProfiles(list);
+  else if (view === "bindings") showBindings(list);
+  else showFields(groups);
+  $("library").scrollTop = scroll;
+}
+
+function ask(title, detail, caption, proceed) {
+  $("confirmTitle").textContent = title;
+  $("confirmText").textContent = detail;
+  $("confirm").textContent = caption;
+  $("confirm").onclick = () => { $("confirmDialog").close(); proceed(); };
+  $("confirmDialog").showModal();
+}
+
+async function mutate(type, payload, message) {
+  const stamp = ++revision;
+  try {
+    const result = await send(type,payload);
+    if (stamp !== revision) return;
+    accept(result);
+    status(message,"ok");
+  } catch (err) { status(err.message,"warning"); }
+}
+
+function previewProfile() {
+  const useCurrent = !editing || $("replace").checked;
+  const rows = useCurrent ? reusable(config.headers) : editing.headers;
+  $("preview").replaceChildren();
+  printRows($("preview"),rows);
+  $("save").disabled = !rows.length;
+  const omitted = useCurrent && effective(config.headers).some(isSensitive);
+  $("description").textContent = !rows.length ? "本页没有可保存的非敏感字段" :
+    (omitted ? "已排除敏感值。" : "") + "仅在本机保存。角标取名称前两个字，已打开的其他页面不受影响。";
+}
+
+function openProfile(profile) {
+  editing = profile;
+  $("formError").textContent = "";
+  $("profileTitle").textContent = profile ? "编辑常用组合" : "存为常用组合";
+  $("name").value = profile?.name || "";
+  $("replaceLabel").hidden = !profile;
+  $("replace").checked = false;
+  $("colors").replaceChildren();
+  const chosen = profile?.color || Object.keys(COLORS)[data.profiles.length % Object.keys(COLORS).length];
+  for (const [color,label] of Object.entries(COLORS)) {
+    const choice = node("input");
+    choice.type = "radio";
+    choice.name = "color";
+    choice.value = color;
+    choice.title = label;
+    choice.setAttribute("aria-label",label);
+    choice.style.background = color;
+    choice.checked = color === chosen;
+    $("colors").append(choice);
+  }
+  previewProfile();
+  $("profileDialog").showModal();
+  $("name").focus();
+}
+
+$("profileForm").onsubmit = async event => {
+  event.preventDefault();
+  $("save").disabled = true;
+  ++revision;
+  try {
+    const result = await send("saveProfile",{
+      id:editing?.id,name:$("name").value,color:$("profileForm").elements.color.value,
+      replace:$("replace").checked
+    });
+    $("profileDialog").close();
+    view = "profiles";
+    $("library").scrollTop = 0;
+    accept(result);
+    status("已保存到本机 · 新标签页可直接选用", "ok");
   } catch (err) {
-    setStatus(`保存失败：${err?.message || String(err)}`, "warn");
+    $("formError").textContent = err.message;
   } finally {
-    isSaving = false;
-    if (needsResave) {
-      needsResave = false;
-      saveNow();
-    }
+    $("save").disabled = false;
   }
+};
+
+$("enabled").onchange = () => apply({...config,enabled:$("enabled").checked});
+$("clear").onclick = () => apply(emptyConfig());
+$("undo").onclick = () => { if (undo) apply(undo,{restore:true}); };
+$("add").onclick = addRow;
+$("reload").onclick = () => apply({...config,enabled:true},{reload:true});
+$("create").onclick = () => openProfile(null);
+$("cancel").onclick = () => $("profileDialog").close();
+$("dismiss").onclick = () => $("confirmDialog").close();
+$("replace").onchange = previewProfile;
+for (const btn of $("views").children) btn.onclick = () => switchView(btn.dataset.view);
+
+async function start() {
+  [tab] = await chrome.tabs.query({active:true,currentWindow:true});
+  if (!tab?.id) throw new Error("无法读取当前页");
+  const host = originOf(tab.url) ? new URL(tab.url).host : tab.title || "新标签页";
+  $("site").textContent = host + " · #" + tab.id;
+  const result = await send("read");
+  $("content").hidden = false;
+  if (!result.profiles.length && result.bindings.some(t => t.id !== tab.id)) view = "bindings";
+  else if (!result.profiles.length && result.history.length) view = "fields";
+  accept(result);
 }
-
-function flushPendingSave() {
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    saveNow();
-  }
-}
-
-window.addEventListener("pagehide", flushPendingSave);
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") {
-    flushPendingSave();
-  }
-});
-
-function renderOtherTabs(otherTabs) {
-  otherTabsCache = otherTabs || [];
-  if (otherTabsCache.length === 0) {
-    copyWrapper.classList.add("hidden");
-    return;
-  }
-
-  copyWrapper.classList.remove("hidden");
-  copyFromSelect.innerHTML = `<option value="">从其他标签页复制...</option>`;
-  for (const t of otherTabsCache) {
-    const opt = document.createElement("option");
-    opt.value = String(t.tabId);
-    const label = t.host ? `${t.host} (#${t.tabId})` : `${t.title.slice(0, 20)} (#${t.tabId})`;
-    opt.textContent = `${label} · ${t.headers.length}条`;
-    copyFromSelect.appendChild(opt);
-  }
-}
-
-async function init() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || typeof tab.id !== "number") {
-    tabMetaEl.textContent = "无法获取当前标签页";
-    setStatus("当前页面不支持注入 Header", "warn");
-    return;
-  }
-
-  currentTabId = tab.id;
-  let hostLabel = "";
-  try {
-    const url = new URL(tab.url || "");
-    hostLabel = url.host || url.protocol;
-  } catch (_) {
-    hostLabel = tab.title || "";
-  }
-  tabMetaEl.textContent = `Tab #${tab.id}${hostLabel ? ` · ${hostLabel}` : ""}`;
-
-  const res = await chrome.runtime.sendMessage({
-    type: "GET_TAB_CONFIG",
-    tabId: currentTabId
-  });
-
-  if (res?.ok && res.config) {
-    state = {
-      enabled: res.config.enabled !== false,
-      headers: Array.isArray(res.config.headers) ? res.config.headers : []
-    };
-    renderOtherTabs(res.otherTabs);
-  }
-
-  tabEnabledEl.checked = state.enabled;
-  renderList();
-  await saveNow();
-}
-
-tabEnabledEl.addEventListener("change", () => {
-  state.enabled = tabEnabledEl.checked;
-  mainEl.classList.toggle("disabled", !state.enabled);
-  scheduleSave(0);
-});
-
-addBtn.addEventListener("click", () => addRow(true));
-
-clearBtn.addEventListener("click", () => {
-  state.headers = [{ enabled: true, key: "", value: "" }];
-  renderList();
-  scheduleSave(0);
-});
-
-copyFromSelect.addEventListener("change", () => {
-  const targetId = Number(copyFromSelect.value);
-  if (!targetId) return;
-  const source = otherTabsCache.find((t) => t.tabId === targetId);
-  if (source && Array.isArray(source.headers)) {
-    state.headers = source.headers.map((h) => ({ ...h }));
-    state.enabled = true;
-    tabEnabledEl.checked = true;
-    renderList();
-    scheduleSave(0);
-  }
-  copyFromSelect.value = "";
-});
-
-init();
+start().catch(err => status(err.message,"warning"));

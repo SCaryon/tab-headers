@@ -1,239 +1,216 @@
-const FULL_RESOURCE_TYPES = [
-  "main_frame",
-  "sub_frame",
-  "stylesheet",
-  "script",
-  "image",
-  "font",
-  "object",
-  "xmlhttprequest",
-  "ping",
-  "csp_report",
-  "media",
-  "websocket",
-  "webtransport",
-  "webbundle",
-  "other"
-];
+import {
+  COLORS, DEFAULT_COLOR, RECENT_KEYS, badgeLabel, cleanRows, effective,
+  emptyConfig, isSensitive, isValid, lower, originOf, reusable, sameHeaders
+} from "./shared.js";
 
-const FALLBACK_RESOURCE_TYPES = [
-  "main_frame",
-  "sub_frame",
-  "stylesheet",
-  "script",
-  "image",
-  "font",
-  "object",
-  "xmlhttprequest",
-  "ping",
-  "media",
-  "websocket",
-  "other"
-];
+const session = chrome.storage.session;
+const local = chrome.storage.local;
+const keyFor = id => "tab_" + id;
+const resourceTypes = chrome.declarativeNetRequest.ResourceType
+  ? Object.values(chrome.declarativeNetRequest.ResourceType)
+  : ["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object",
+     "xmlhttprequest", "ping", "csp_report", "media", "websocket", "other"];
 
-// RFC 7230 token 校验，避免非法 Header 名导致 DNR 报错
-const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-
-function storageKey(tabId) {
-  return `tab_${tabId}`;
+async function readConfig(id) {
+  const key = keyFor(id);
+  return (await session.get(key))[key] || emptyConfig();
 }
 
-function isValidHeaderName(name) {
-  return typeof name === "string" && name.length > 0 && HEADER_NAME_RE.test(name);
-}
-
-function isValidHeaderValue(value) {
-  return typeof value === "string" && !/[\r\n]/.test(value);
-}
-
-function sanitizeHeaders(headers) {
-  if (!Array.isArray(headers)) return [];
-  return headers.map((item) => ({
-    enabled: item?.enabled !== false,
-    key: typeof item?.key === "string" ? item.key : "",
-    value: typeof item?.value === "string" ? item.value : ""
-  }));
-}
-
-function buildEffectiveHeaders(headers) {
-  // 同名 Header（大小写不敏感）按顺序以后者覆盖前者
-  const dedupMap = new Map();
-  let invalidCount = 0;
-
-  for (const item of headers) {
-    const key = item.key.trim();
-    const value = item.value;
-    if (!key && !value) continue;
-
-    if (!isValidHeaderName(key) || !isValidHeaderValue(value)) {
-      if (item.enabled) invalidCount += 1;
-      continue;
-    }
-
-    if (item.enabled) {
-      dedupMap.set(key.toLowerCase(), {
-        header: key,
-        operation: "set",
-        value
-      });
-    }
-  }
-
-  return {
-    requestHeaders: Array.from(dedupMap.values()),
-    invalidCount
-  };
-}
-
-async function updateBadge(tabId, enabled, activeCount, totalValidEnabledCount) {
-  try {
-    if (enabled && activeCount > 0) {
-      await chrome.action.setBadgeText({ tabId, text: String(activeCount) });
-      await chrome.action.setBadgeBackgroundColor({ tabId, color: "#16a34a" });
-    } else if (!enabled && totalValidEnabledCount > 0) {
-      await chrome.action.setBadgeText({ tabId, text: "OFF" });
-      await chrome.action.setBadgeBackgroundColor({ tabId, color: "#94a3b8" });
-    } else {
-      await chrome.action.setBadgeText({ tabId, text: "" });
-    }
-  } catch (_) {
-    // 标签页可能已关闭，忽略即可
-  }
-}
-
-async function applyTabRule(tabId, config) {
-  const enabled = config?.enabled !== false;
-  const headers = sanitizeHeaders(config?.headers);
-  const { requestHeaders, invalidCount } = buildEffectiveHeaders(headers);
-
-  const shouldApply = enabled && requestHeaders.length > 0;
-  const makeRule = (resourceTypes) => ({
-    id: tabId,
-    priority: 1,
-    condition: {
-      tabIds: [tabId],
-      resourceTypes
-    },
+async function changeRule(id, config) {
+  const rows = config.enabled ? effective(config.headers) : [];
+  const addRules = rows.length ? [{
+    id, priority: 1,
+    condition: {tabIds: [id], resourceTypes},
     action: {
       type: "modifyHeaders",
-      requestHeaders
+      requestHeaders: rows.map(({key, value}) => ({header: key, operation: "set", value}))
     }
-  });
+  }] : [];
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id], addRules });
+}
 
-  if (!shouldApply) {
-    await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [tabId]
-    });
-  } else {
-    try {
-      await chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [tabId],
-        addRules: [makeRule(FULL_RESOURCE_TYPES)]
-      });
-    } catch (err) {
-      // 兼容较旧版本 Chrome 不识别 webtransport/webbundle 的情况
-      await chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [tabId],
-        addRules: [makeRule(FALLBACK_RESOURCE_TYPES)]
-      });
-    }
+async function showBadge(id, config) {
+  const rows = effective(config.headers);
+  const badge = rows.length ? badgeLabel(config) : "";
+  const color = config.enabled ? config.profile?.color || DEFAULT_COLOR : "#64748b";
+  const summary = rows.map(row => row.key + " = " + (isSensitive(row) ? "••••" : row.value)).join("\n");
+  const title = ["Tab Headers（仅当前标签页生效）", config.profile?.name, !config.enabled && "已暂停", summary]
+    .filter(Boolean).join("\n").slice(0, 450);
+  await Promise.all([
+    chrome.action.setBadgeBackgroundColor({tabId:id, color}),
+    chrome.action.setBadgeText({tabId:id, text:badge}),
+    chrome.action.setTitle({tabId:id, title})
+  ]);
+}
+
+async function commit(id, raw) {
+  const headers = cleanRows(raw.headers);
+  const config = headers.length ? { enabled:raw.enabled !== false, headers } : emptyConfig();
+  if (raw.profile && effective(headers).length) config.profile = { ...raw.profile };
+  const before = await readConfig(id);
+  try {
+    await changeRule(id, config);
+  } catch {
+    // Chrome can include a header value in its rejection. Never echo it into the UI.
+    throw new Error("浏览器拒绝了请求头，原规则保持不变。请检查名称和内容");
   }
+  try {
+    if (headers.length) await session.set({ [keyFor(id)]:config });
+    else await session.remove(keyFor(id));
+  } catch (error) {
+    await changeRule(id, before);
+    throw error;
+  }
+  await showBadge(id, config);
+  return config;
+}
 
-  const activeCount = shouldApply ? requestHeaders.length : 0;
-  await updateBadge(tabId, enabled, activeCount, requestHeaders.length);
+// Only explicitly allowed, non-sensitive fields are written automatically.
+// The most recent value is recorded on commit of an edit, never on each keystroke.
+async function remember(tab, config) {
+  const origin = originOf(tab.url);
+  if (tab.incognito || !origin || !config.enabled) return;
+  const items = reusable(config.headers).filter(row =>
+    RECENT_KEYS.has(lower(row.key)) && row.value.trim() && row.value.length <= 256
+  ).map(({key,value}) => ({origin,key,value}));
+  if (!items.length) return;
+  const {history=[]} = await local.get("history");
+  const counts = new Map();
+  const seen = new Set();
+  const updated = [...items, ...history].filter(item => {
+    const group = JSON.stringify([item.origin, lower(item.key)]);
+    const identity = JSON.stringify([group, item.value]);
+    const n = counts.get(group) || 0;
+    if (seen.has(identity) || n >= 8) return false;
+    counts.set(group, n+1);
+    seen.add(identity);
+    return true;
+  }).slice(0, 120);
+  if (JSON.stringify(updated) !== JSON.stringify(history)) await local.set({history:updated});
+}
 
-  return {
-    activeCount,
-    validCount: requestHeaders.length,
-    invalidCount
+async function snapshot(tab) {
+  const [all, tabs, saved] = await Promise.all([
+    session.get(null), chrome.tabs.query({}), local.get({profiles:[],history:[]})
+  ]);
+  const config = all[keyFor(tab.id)] || emptyConfig();
+  const bindings = [];
+  for (const other of tabs) {
+    if (tab.incognito !== other.incognito) continue;
+    const data = all[keyFor(other.id)];
+    if (!data) continue;
+    const rows = effective(data.headers);
+    if (!rows.length) continue;
+    // The popup gets only masked data for secrets on other tabs.
+    bindings.push({
+      id:other.id, index:other.index, title:other.title, windowId:other.windowId,
+      origin:originOf(other.url), enabled:data.enabled, profile:data.profile,
+      headers:rows.map(row => isSensitive(row) ? {...row, value:"••••••", hidden:true} : row)
+    });
+  }
+  const origin = originOf(tab.url);
+  const history = tab.incognito ? [] : saved.history.filter(row => row.origin === origin && !isSensitive(row));
+  return { config, bindings, history, profiles:saved.profiles };
+}
+
+async function saveProfile(tab, message) {
+  const {profiles=[]} = await local.get("profiles");
+  const old = profiles.find(p => p.id === message.id);
+  if (message.id && !old) throw new Error("该组合已删除，请重新打开弹窗");
+  const name = message.name.trim();
+  if (!name || name.length > 24) throw new Error("请输入 1 到 24 个字符的组合名");
+  if (profiles.some(p => p.id !== message.id && lower(p.name) === lower(name))) {
+    throw new Error("组合名已存在，请改名或编辑原组合");
+  }
+  const config = await readConfig(tab.id);
+  const updateRows = !old || message.replace;
+  const headers = updateRows ? reusable(config.headers) : old.headers;
+  if (!headers.length) throw new Error("没有可保存的非敏感字段");
+  if (updateRows && config.headers.some(row => row.enabled && !isValid(row))) {
+    throw new Error("请先修正无效的请求头");
+  }
+  const meta = {
+    id:old?.id || crypto.randomUUID(), name,
+    color:Object.hasOwn(COLORS, message.color) ? message.color : DEFAULT_COLOR
   };
-}
-
-async function getOtherConfiguredTabs(currentTabId) {
-  const allData = await chrome.storage.session.get(null);
-  const openTabs = await chrome.tabs.query({});
-  const tabMap = new Map(openTabs.map((t) => [t.id, t]));
-  const result = [];
-
-  for (const [k, val] of Object.entries(allData)) {
-    if (!k.startsWith("tab_")) continue;
-    const tid = Number(k.slice(4));
-    if (!Number.isInteger(tid) || tid === currentTabId) continue;
-    const tab = tabMap.get(tid);
-    if (!tab) continue;
-    const headers = sanitizeHeaders(val?.headers).filter((h) => h.key.trim() !== "");
-    if (headers.length === 0) continue;
-
-    let host = "";
-    try {
-      host = tab.url ? new URL(tab.url).host : "";
-    } catch (_) {
-      host = "";
-    }
-
-    result.push({
-      tabId: tid,
-      title: tab.title || host || `Tab #${tid}`,
-      host,
-      headers
-    });
+  const profile = { ...meta, headers };
+  const updated = old ? profiles.map(p => p.id === old.id ? profile : p) : [profile,...profiles];
+  await local.set({profiles:updated});
+  // Never overwrite live copies when editing a library entry. Only label the
+  // current page if its effective contents match what has just been saved.
+  const matches = sameHeaders(effective(config.headers), headers);
+  if (matches && (updateRows || config.profile?.id === old?.id)) {
+    await commit(tab.id, {...config, profile:meta});
   }
-
-  return result;
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  (async () => {
-    if (message?.type === "GET_TAB_CONFIG") {
-      const tabId = message.tabId;
-      const key = storageKey(tabId);
-      const stored = await chrome.storage.session.get(key);
-      const config = stored[key] || { enabled: true, headers: [] };
-      const otherTabs = await getOtherConfiguredTabs(tabId);
-      sendResponse({ ok: true, config, otherTabs });
-      return;
+async function removeTab(id) {
+  await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds:[id]});
+  await session.remove(keyFor(id));
+}
+
+async function handle(message) {
+  const tab = await chrome.tabs.get(message.tabId);
+  switch (message.type) {
+    case "read":
+      break;
+    case "save": {
+      const config = await commit(tab.id, message.config);
+      if (message.final) await remember(tab, config);
+      if (message.reload) await chrome.tabs.reload(tab.id);
+      if (!message.final) return {config};
+      break;
     }
-
-    if (message?.type === "SAVE_TAB_CONFIG") {
-      const tabId = message.tabId;
-      const config = {
-        enabled: message.config?.enabled !== false,
-        headers: sanitizeHeaders(message.config?.headers)
-      };
-
-      const key = storageKey(tabId);
-      const hasAnyContent = config.headers.some((h) => h.key.trim() || h.value);
-      if (!hasAnyContent && config.enabled) {
-        await chrome.storage.session.remove(key);
-      } else {
-        await chrome.storage.session.set({ [key]: config });
+    case "remember":
+      await remember(tab, await readConfig(tab.id));
+      break;
+    case "saveProfile":
+      if (tab.incognito) throw new Error("无痕窗口不保存组合");
+      await saveProfile(tab, message);
+      break;
+    case "deleteProfile": {
+      const {profiles=[]} = await local.get("profiles");
+      await local.set({profiles:profiles.filter(p => p.id !== message.id)});
+      break;
+    }
+    case "forget": {
+      const {history=[]} = await local.get("history");
+      const origin = originOf(tab.url);
+      await local.set({history:history.filter(r => !(r.origin === origin &&
+        lower(r.key) === lower(message.key) && r.value === message.value))});
+      break;
+    }
+    case "focus":
+    case "unbind": {
+      const target = await chrome.tabs.get(message.targetId);
+      if (tab.incognito !== target.incognito || target.id === tab.id) throw new Error("目标页面不可用");
+      if (message.type === "focus") {
+        await chrome.tabs.update(target.id, {active:true});
+        await chrome.windows.update(target.windowId, {focused:true});
+        return {};
       }
-
-      const stats = await applyTabRule(tabId, config);
-      sendResponse({ ok: true, ...stats });
-      return;
+      await commit(target.id, emptyConfig());
+      break;
     }
+    default: throw new Error("未知操作");
+  }
+  return snapshot(tab);
+}
 
-    sendResponse({ ok: false, error: "Unknown message type" });
-  })().catch((err) => {
-    sendResponse({ ok: false, error: err?.message || String(err) });
-  });
-
+// A closing popup must not drop a final edit behind a slower save. Serialize
+// short mutations here, including cross-window edits and tab removal.
+let queue = Promise.resolve();
+function run(task) {
+  const pending = queue.then(task);
+  queue = pending.catch(() => {});
+  return pending;
+}
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (sender.id !== chrome.runtime.id || !Number.isInteger(message.tabId)) return false;
+  run(() => handle(message)).then(
+    data => reply({ ok:true, ...data }),
+    err => reply({ ok:false, error:err.message || "操作失败" })
+  );
   return true;
 });
-
-// 标签页关闭时自动清理规则和会话配置
-chrome.tabs.onRemoved.addListener(async (tabId) => {
-  try {
-    await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [tabId]
-    });
-  } catch (_) {
-    // 忽略
-  }
-  try {
-    await chrome.storage.session.remove(storageKey(tabId));
-  } catch (_) {
-    // 忽略
-  }
-});
+chrome.tabs.onRemoved.addListener(id => { run(() => removeTab(id)); });
