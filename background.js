@@ -1,51 +1,42 @@
 import {
-  COLORS, DEFAULT_COLOR, RECENT_KEYS, badgeLabel, cleanRows, effective,
+  COLORS, DEFAULT_COLOR, RECENT_KEYS, indicator, cleanRows, effective,
   emptyConfig, isSensitive, isValid, lower, originOf, reusable, sameHeaders
 } from "./shared.js";
+import { changeRule, registerNavigation, defaults, rememberDefault, forgetDefault } from "./navigation.js";
+import { siteFor } from "./site.js";
 
 const session = chrome.storage.session;
 const local = chrome.storage.local;
 const keyFor = id => "tab_" + id;
-const resourceTypes = chrome.declarativeNetRequest.ResourceType
-  ? Object.values(chrome.declarativeNetRequest.ResourceType)
-  : ["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object",
-     "xmlhttprequest", "ping", "csp_report", "media", "websocket", "other"];
 
 async function readConfig(id) {
   const key = keyFor(id);
   return (await session.get(key))[key] || emptyConfig();
 }
 
-async function changeRule(id, config) {
-  const rows = config.enabled ? effective(config.headers) : [];
-  const addRules = rows.length ? [{
-    id, priority: 1,
-    condition: {tabIds: [id], resourceTypes},
-    action: {
-      type: "modifyHeaders",
-      requestHeaders: rows.map(({key, value}) => ({header: key, operation: "set", value}))
-    }
-  }] : [];
-  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id], addRules });
-}
-
-async function showBadge(id, config) {
+async function showBadge(id, config, url = config.origin) {
   const rows = effective(config.headers);
-  const badge = rows.length ? badgeLabel(config) : "";
-  const color = config.enabled ? config.profile?.color || DEFAULT_COLOR : "#64748b";
+  const {text,color,label} = indicator(config,await siteFor(url),originOf(url));
   const summary = rows.map(row => row.key + " = " + (isSensitive(row) ? "••••" : row.value)).join("\n");
-  const title = ["Tab Headers（仅当前标签页生效）", config.profile?.name, !config.enabled && "已暂停", summary]
+  const title = ["Tab Headers（"+label+"）", config.site, config.profile?.name, summary]
     .filter(Boolean).join("\n").slice(0, 450);
+  const target = id === undefined ? {} : {tabId:id};
   await Promise.all([
-    chrome.action.setBadgeBackgroundColor({tabId:id, color}),
-    chrome.action.setBadgeText({tabId:id, text:badge}),
-    chrome.action.setTitle({tabId:id, title})
+    chrome.action.setBadgeBackgroundColor({...target,color}),
+    chrome.action.setBadgeTextColor?.({...target,color:"#ffffff"}),
+    chrome.action.setBadgeText({...target,text}),
+    chrome.action.setTitle({...target,title})
   ]);
 }
 
 async function commit(id, raw) {
   const headers = cleanRows(raw.headers);
   const config = headers.length ? { enabled:raw.enabled !== false, headers } : emptyConfig();
+  if (headers.length) {
+    config.origin = raw.origin;
+    config.site = raw.site;
+    if (raw.inherited) config.inherited = raw.inherited;
+  }
   if (raw.profile && effective(headers).length) config.profile = { ...raw.profile };
   const before = await readConfig(id);
   try {
@@ -69,7 +60,8 @@ async function commit(id, raw) {
 // The most recent value is recorded on commit of an edit, never on each keystroke.
 async function remember(tab, config) {
   const origin = originOf(tab.url);
-  if (tab.incognito || !origin || !config.enabled) return;
+  if (tab.incognito || !origin || !config.enabled || await siteFor(origin) !== config.site) return;
+  await rememberDefault(config);
   const items = reusable(config.headers).filter(row =>
     RECENT_KEYS.has(lower(row.key)) && row.value.trim() && row.value.length <= 256
   ).map(({key,value}) => ({origin,key,value}));
@@ -104,13 +96,16 @@ async function snapshot(tab) {
     // The popup gets only masked data for secrets on other tabs.
     bindings.push({
       id:other.id, index:other.index, title:other.title, windowId:other.windowId,
-      origin:originOf(other.url), enabled:data.enabled, profile:data.profile,
+      origin:originOf(other.url), enabled:data.enabled, profile:data.profile, site:data.site,
+      outside:await siteFor(other.url) !== data.site,
       headers:rows.map(row => isSensitive(row) ? {...row, value:"••••••", hidden:true} : row)
     });
   }
   const origin = originOf(tab.url);
   const history = tab.incognito ? [] : saved.history.filter(row => row.origin === origin && !isSensitive(row));
-  return { config, bindings, history, profiles:saved.profiles };
+  const currentSite = await siteFor(tab.url);
+  const recent = tab.incognito ? null : (await defaults()).find(x=>x.site===currentSite);
+  return { config, bindings, history, profiles:saved.profiles, currentSite, recent };
 }
 
 async function saveProfile(tab, message) {
@@ -140,12 +135,21 @@ async function saveProfile(tab, message) {
   // current page if its effective contents match what has just been saved.
   const matches = sameHeaders(effective(config.headers), headers);
   if (matches && (updateRows || config.profile?.id === old?.id)) {
-    await commit(tab.id, {...config, profile:meta});
+    const named = await commit(tab.id, {...config, profile:meta,inherited:false});
+    await remember(tab,named);
   }
 }
 
+const pending = new Map();
+function stopTimer(id) {
+  clearTimeout(pending.get(id));
+  pending.delete(id);
+}
+
 async function removeTab(id) {
-  await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds:[id]});
+  stopTimer(id);
+  if (!(await readConfig(id)).headers.length) return;
+  await changeRule(id,emptyConfig());
   await session.remove(keyFor(id));
 }
 
@@ -155,14 +159,33 @@ async function handle(message) {
     case "read":
       break;
     case "save": {
-      const config = await commit(tab.id, message.config);
+      stopTimer(tab.id);
+      const origin = originOf(tab.url);
+      const site = await siteFor(tab.url);
+      if (!site && message.config.headers.some(h=>h.key || h.value)) {
+        throw new Error("请先打开要配置的 HTTP 或 HTTPS 网页");
+      }
+      const config = await commit(tab.id, {...message.config, origin, site, inherited:false});
       if (message.final) await remember(tab, config);
+      else if (!tab.incognito && config.headers.length) {
+        // A popup can be destroyed before the last field dispatches change.
+        pending.set(tab.id,setTimeout(()=>run(async()=>{
+          pending.delete(tab.id);
+          const latest = await readConfig(tab.id);
+          if (latest.headers.length) await remember(tab,latest);
+        }),650));
+      }
       if (message.reload) await chrome.tabs.reload(tab.id);
       if (!message.final) return {config};
       break;
     }
     case "remember":
+      stopTimer(tab.id);
       await remember(tab, await readConfig(tab.id));
+      break;
+    case "forgetDefault":
+      stopTimer(tab.id);
+      if (!tab.incognito) await forgetDefault(await siteFor(tab.url));
       break;
     case "saveProfile":
       if (tab.incognito) throw new Error("无痕窗口不保存组合");
@@ -205,9 +228,13 @@ function run(task) {
   queue = pending.catch(() => {});
   return pending;
 }
+const continueNavigation = registerNavigation({run,readConfig,commit,showBadge});
+run(()=>showBadge(undefined,emptyConfig()));
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (sender.id !== chrome.runtime.id || !Number.isInteger(message.tabId)) return false;
-  run(() => handle(message)).then(
+  if (sender.id !== chrome.runtime.id) return false;
+  const navigation = message.type === "continueNavigation";
+  if (!navigation && (sender.url !== chrome.runtime.getURL("popup.html") || !Number.isInteger(message.tabId))) return false;
+  run(() => navigation ? continueNavigation(sender) : handle(message)).then(
     data => reply({ ok:true, ...data }),
     err => reply({ ok:false, error:err.message || "操作失败" })
   );

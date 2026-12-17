@@ -1,16 +1,20 @@
 {
   "manifest_version": 3,
   "name": "Tab Headers",
-  "version": "1.1.0",
-  "description": "按标签页独立设置请求头，保存常用组合、查看所有绑定、复制配置或复用同站点的字段值。",
-  "permissions": ["declarativeNetRequest", "tabs", "storage"],
+  "version": "1.1.1",
+  "description": "按标签页独立设置请求头，同站链接新开页面时继承非敏感字段，支持常用组合和绑定总览。",
+  "permissions": ["declarativeNetRequest", "tabs", "storage", "webNavigation"],
   "host_permissions": ["<all_urls>"],
+  "web_accessible_resources": [{
+    "resources": ["handoff.html"],
+    "matches": ["http://*/*", "https://*/*"]
+  }],
   "background": {
     "service_worker": "background.js",
     "type": "module"
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Tab Headers（仅当前标签页生效）"
+    "default_title": "Tab Headers（同站链接可继承）"
   }
 }

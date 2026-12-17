@@ -35,6 +35,10 @@
         <button id="reload" class="primary">应用并刷新</button>
       </div>
     </section>
+    <div id="defaultRow" class="bar" hidden>
+      <span id="defaultLabel" class="grow ellipsis"></span>
+      <button id="forgetDefault" class="link quiet">清除默认</button>
+    </div>
     <nav id="views" aria-label="选择复用方式">
       <button data-view="profiles">常用组合 <span></span></button>
       <button data-view="bindings">绑定总览 <span></span></button>
@@ -42,13 +46,13 @@
     </nav>
     <section id="library" aria-label="可复用的 Header"></section>
   </main>
-  <footer id="status" role="status" aria-live="polite">仅当前标签页生效</footer>
+  <footer id="status" role="status" aria-live="polite">同站链接可继承非敏感字段</footer>
   <dialog id="profileDialog" aria-labelledby="profileTitle">
     <form id="profileForm">
       <h2 id="profileTitle">存为常用组合</h2>
       <label for="name">组合名称</label>
       <input id="name" type="text" maxlength="24" placeholder="例如 社区联调" autocomplete="off" required>
-      <div class="bar palette"><span>角标颜色</span><div id="colors" class="bar" role="group" aria-label="组合颜色"></div></div>
+      <div class="bar palette"><span>组合颜色</span><div id="colors" class="bar" role="group" aria-label="组合颜色"></div></div>
       <label class="bar" id="replaceLabel"><input type="checkbox" id="replace">用本页的请求头更新此组合</label>
       <div id="preview"></div>
       <div id="description" class="sub"></div>

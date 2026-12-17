@@ -53,13 +53,15 @@ export function originOf(url) {
   }
 }
 
-export function badgeLabel(config) {
-  if (!config.enabled) return "OFF";
-  if (config.profile) return Array.from(config.profile.name).slice(0, 2).join("");
+export function indicator(config, site, origin) {
   const headers = effective(config.headers);
-  const lane = headers.find(row => /^(x-lane|x-swimlane|x-matrix-lane)$/i.test(row.key.trim()) && !isSensitive(row));
-  const short = lane?.value.trim().replace(/^(feat|feature|fix|dev)[-_/]/i, "");
-  return short ? Array.from(short).slice(0, 4).join("") : String(headers.length);
+  const inactive = {text:"—", color:"#64748b", label:"未绑定", count:0};
+  if (!headers.length) return inactive;
+  if (!site || site !== config.site) return {...inactive,label:"不在绑定站点"};
+  if (!config.enabled) return {...inactive,text:"OFF",color:"#b45309",label:"已暂停"};
+  const count = headers.filter(r=>origin===config.origin || !isSensitive(r)).length;
+  if (!count) return {...inactive,label:"不在绑定来源"};
+  return {text:"ON", color:"#078346", label:count+" 条生效", count};
 }
 
 // Replacing a single key does not discard any unrelated headers.

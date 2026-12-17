@@ -1,6 +1,6 @@
 import {
   COLORS, DEFAULT_COLOR, blankRow, cleanRows, effective, emptyConfig,
-  fillField, isSensitive, isValid, lower, originOf, reusable, sameHeaders
+  fillField, indicator, isSensitive, isValid, lower, originOf, reusable, sameHeaders
 } from "./shared.js";
 
 const $ = id => document.getElementById(id);
@@ -48,7 +48,8 @@ async function send(type, payload = {}) {
 function bindings() {
   const others = data.bindings.filter(t => t.id !== tab.id);
   const headers = effective(config.headers);
-  const current = { ...tab, headers, origin:originOf(tab.url), enabled:config.enabled, profile:config.profile };
+  const current = { ...tab, headers, origin:originOf(tab.url), enabled:config.enabled, profile:config.profile,
+    outside:config.site && config.site !== data.currentSite };
   return headers.length ? [current,...others] : others;
 }
 
@@ -56,23 +57,39 @@ function renderSummary() {
   const rows = effective(config.headers);
   const invalid = config.headers.filter(r => r.enabled && (r.key.trim() || r.value) && !isValid(r)).length;
   const name = config.profile?.name || (rows.length ? "自定义" : "未绑定");
-  const summary = !config.enabled ? "已暂停" : rows.length ? rows.length + " 条生效" : "输入后自动生效";
+  const outside = config.site && config.site !== data.currentSite;
+  const light = indicator(config,data.currentSite,originOf(tab.url));
+  const summary = rows.length ? light.label : "输入后自动生效";
   const title = node("strong", "ellipsis", name);
   title.title = name;
   const tag = node("span", "sub", summary);
-  if (rows.length && config.enabled) tag.classList.add("ok");
+  if (light.count) tag.classList.add("ok");
   $("current").replaceChildren(dot(config.profile?.color || (rows.length ? DEFAULT_COLOR : "")), title, tag);
   $("enabled").checked = config.enabled;
+  $("enabled").disabled = !!outside;
+  $("add").disabled = !!outside;
+  $("rows").inert = !!outside;
   $("toggleText").textContent = config.enabled ? "本页开启" : "已暂停";
   $("undo").hidden = !undo;
   $("clear").disabled = !cleanRows(config.headers).length;
   $("create").disabled = tab.incognito || !reusable(config.headers).length || invalid > 0;
-  $("reload").disabled = !originOf(tab.url) || invalid > 0;
+  $("reload").disabled = outside || !originOf(tab.url) || invalid > 0;
   if (invalid) status(`${invalid} 条无效，未加入规则。请检查 Header Key 或 Value`, "warning");
+  else if (outside) status("已离开 " + config.site + "，原配置已暂停。可清空后编辑或选择新组合。","warning");
   else if (config.headers.some(isSensitive)) status("敏感值已遮挡，仅当前页使用，不保存到组合、历史或跨页复制。");
   else if (!config.enabled) status("本页已暂停，恢复后才会附加请求头。");
-  else if (rows.length) status("仅当前标签页生效 · 同名字段以最后一条已勾选的值为准", "ok");
-  else status("新标签页默认不绑定 · 可选择常用组合或从其他页面复制");
+  else if (rows.length) status((config.inherited === "recent" ? "已沿用最近绑定 · 独立副本" :
+    config.inherited ? "已从来源页继承 · 独立副本" : "同站链接自动继承非敏感字段") + " · " + (config.site || data.currentSite), "ok");
+  else status("链接优先继承来源页 · 手动新页沿用同主域最近绑定");
+}
+
+function renderDefault() {
+  const item = data.recent;
+  $("defaultRow").hidden = !item;
+  if (!item) return;
+  const details = item.headers.map(h => h.key+"="+h.value).join(" · ");
+  $("defaultLabel").textContent = "新页默认 · " + (item.profile?.name || item.site) + " · " + details;
+  $("defaultLabel").title = item.site + " · " + details;
 }
 
 function renderRows() {
@@ -145,8 +162,11 @@ async function saveEdit() {
   // Dispatch immediately, even when the user closes the popup between edits.
   const stamp = ++revision;
   try {
-    await send("save",{ config, final:false });
+    const result = await send("save",{ config, final:false });
     if (stamp !== revision) return;
+    config.site = result.config.site;
+    config.origin = result.config.origin;
+    delete config.inherited;
     renderSummary();
     renderLibrary();
   } catch (error) {
@@ -160,7 +180,10 @@ function finishEdit() {
   const stamp = revision;
   send("remember").then(result => {
     // Do not remove an action button on blur before its click is delivered.
-    if (stamp === revision) data = result;
+    if (stamp === revision) {
+      data = result;
+      renderDefault();
+    }
   }).catch(err => status(err.message,"warning"));
 }
 window.addEventListener("pagehide",finishEdit);
@@ -169,6 +192,7 @@ document.addEventListener("visibilitychange", () => { if (document.hidden) finis
 function accept(result) {
   data = result;
   config = structuredClone(result.config);
+  renderDefault();
   renderRows();
   renderSummary();
   renderLibrary();
@@ -240,7 +264,7 @@ function showProfiles(list) {
   }
   for (const profile of data.profiles) {
     const bound = list.filter(t => sameProfile(t,profile));
-    const here = bound.some(t => t.id === tab.id && t.enabled);
+    const here = bound.some(t => t.id === tab.id && t.enabled && !t.outside);
     const meta = {id:profile.id,name:profile.name,color:profile.color};
     const use = reload => apply({enabled:true,headers:profile.headers,profile:meta},
       {reload,message:"已应用「"+profile.name+"」 · 本页独立生效"});
@@ -260,7 +284,7 @@ function showBindings(list) {
     const here = source.id === tab.id;
     const host = source.origin ? new URL(source.origin).host : "浏览器页面";
     const name = (here ? "本页 · " : "") + (source.profile?.name || source.title || host);
-    const subtitle = (source.enabled ? "生效中" : "已暂停") + " · #" + source.id;
+    const subtitle = (source.outside ? "跨站未生效" : source.enabled ? "生效中" : "已暂停") + " · #" + source.id;
     const controls = item(name,subtitle,source.profile?.color || DEFAULT_COLOR,source.headers);
     const info = controls.previousElementSibling;
     const detail = node("div","sub ellipsis",host + (source.profile ? " · " + source.title : ""));
@@ -302,7 +326,7 @@ function fields(list) {
   }
   const origin = originOf(tab.url);
   for (const source of list) {
-    if (!origin || source.origin !== origin) continue;
+    if (!origin || source.origin !== origin || source.outside) continue;
     for (const row of source.headers) collect(row, source.id === tab.id ? "本页" : "#"+source.id);
   }
   for (const row of data.history) collect(row,"",true);
@@ -333,9 +357,10 @@ function showFields(groups) {
       line.append(action("忘记","tiny quiet",()=>mutate("forget",{key:row.key,value:row.value},
         "已移除这条历史，正在使用或存为组合的值仍可选择")));
     }
-    const here = effective(config.headers).some(r=>lower(r.key)===field && r.value===row.value);
+    const rows = config.site && config.site !== data.currentSite ? [] : config.headers;
+    const here = effective(rows).some(r=>lower(r.key)===field && r.value===row.value);
     line.append(here && config.enabled ? node("span","live","✓ 本页") : action("填入","apply",()=>{
-      apply({enabled:true, headers:fillField(config.headers,row)}, {message:"已替换 "+row.key+"，其他字段保持不变"});
+      apply({enabled:true, headers:fillField(rows,row)}, {message:"已替换 "+row.key+"，其他字段保持不变"});
     }));
     $("library").append(line);
   }
@@ -389,7 +414,7 @@ function previewProfile() {
   $("save").disabled = !rows.length;
   const omitted = useCurrent && effective(config.headers).some(isSensitive);
   $("description").textContent = !rows.length ? "本页没有可保存的非敏感字段" :
-    (omitted ? "已排除敏感值。" : "") + "仅在本机保存。角标取名称前两个字，已打开的其他页面不受影响。";
+    (omitted ? "已排除敏感值。" : "") + "仅在本机保存，已打开的其他页面不受影响。";
 }
 
 function openProfile(profile) {
@@ -440,6 +465,7 @@ $("profileForm").onsubmit = async event => {
 
 $("enabled").onchange = () => apply({...config,enabled:$("enabled").checked});
 $("clear").onclick = () => apply(emptyConfig());
+$("forgetDefault").onclick = () => mutate("forgetDefault",{},"已清除本站新页默认值，当前绑定不变");
 $("undo").onclick = () => { if (undo) apply(undo,{restore:true}); };
 $("add").onclick = addRow;
 $("reload").onclick = () => apply({...config,enabled:true},{reload:true});
