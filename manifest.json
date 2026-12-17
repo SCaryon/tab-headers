@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Tab Headers",
+  "version": "1.0.0",
+  "description": "按标签页隔离的极简 HTTP 请求头自定义插件，不同标签页独立生效，关闭自动清理。",
+  "permissions": [
+    "declarativeNetRequest",
+    "tabs",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Tab Headers（仅当前标签页生效）"
+  }
+}

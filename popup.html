@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tab Headers</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="title-group">
+        <div class="title">Tab Headers</div>
+        <div id="tabMeta" class="tab-meta">读取当前标签页...</div>
+      </div>
+      <label class="switch" title="开启或暂停当前标签页的自定义 Header">
+        <input id="tabEnabled" type="checkbox" checked />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <main class="main">
+      <div class="table-head">
+        <span class="col-check"></span>
+        <span class="col-key">Header Key</span>
+        <span class="col-val">Header Value</span>
+        <span class="col-act"></span>
+      </div>
+      <div id="headerList" class="header-list"></div>
+    </main>
+
+    <div class="actions">
+      <div class="actions-left">
+        <button id="addBtn" class="btn btn-primary" type="button">+ 添加</button>
+        <button id="clearBtn" class="btn btn-ghost" type="button">清空本页</button>
+      </div>
+      <div id="copyWrapper" class="copy-wrapper hidden">
+        <select id="copyFromSelect" class="select" title="从其他已配置的标签页复制 Header">
+          <option value="">从其他标签页复制...</option>
+        </select>
+      </div>
+    </div>
+
+    <footer id="statusBar" class="status-bar">
+      仅当前标签页生效
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
