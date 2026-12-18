@@ -2,7 +2,8 @@ import {
   COLORS, DEFAULT_COLOR, RECENT_KEYS, indicator, cleanRows, effective,
   emptyConfig, isSensitive, isValid, lower, originOf, reusable, sameHeaders
 } from "./shared.js";
-import { changeRule, registerNavigation, defaults, rememberDefault, forgetDefault } from "./navigation.js";
+import { changeRule, registerNavigation, defaults, rememberDefault, forgetDefault,
+  openBoundLink, syncLinks } from "./navigation.js";
 import { siteFor } from "./site.js";
 
 const session = chrome.storage.session;
@@ -53,6 +54,10 @@ async function commit(id, raw) {
     throw error;
   }
   await showBadge(id, config);
+  if (!raw.inherited) {
+    const tab = await chrome.tabs.get(id);
+    await syncLinks(tab,config);
+  }
   return config;
 }
 
@@ -148,7 +153,6 @@ function stopTimer(id) {
 
 async function removeTab(id) {
   stopTimer(id);
-  if (!(await readConfig(id)).headers.length) return;
   await changeRule(id,emptyConfig());
   await session.remove(keyFor(id));
 }
@@ -228,13 +232,19 @@ function run(task) {
   queue = pending.catch(() => {});
   return pending;
 }
-const continueNavigation = registerNavigation({run,readConfig,commit,showBadge});
+registerNavigation({run,readConfig,commit,showBadge});
 run(()=>showBadge(undefined,emptyConfig()));
+run(()=>local.setAccessLevel({accessLevel:"TRUSTED_CONTEXTS"}));
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return false;
-  const navigation = message.type === "continueNavigation";
-  if (!navigation && (sender.url !== chrome.runtime.getURL("popup.html") || !Number.isInteger(message.tabId))) return false;
-  run(() => navigation ? continueNavigation(sender) : handle(message)).then(
+  if (message?.type === "openBoundLink") {
+    run(()=>openBoundLink(sender,message,{readConfig,commit})).then(
+      result=>reply(result), ()=>reply({native:true})
+    );
+    return true;
+  }
+  if (sender.url !== chrome.runtime.getURL("popup.html") || !Number.isInteger(message?.tabId)) return false;
+  run(() => handle(message)).then(
     data => reply({ ok:true, ...data }),
     err => reply({ ok:false, error:err.message || "操作失败" })
   );
