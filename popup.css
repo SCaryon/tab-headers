@@ -41,6 +41,9 @@ input.invalid { border-color:var(--warn) }
 .toggle input::before { content:""; display:block; height:14px; width:14px; border-radius:100%; background:white }
 .toggle input:checked { background:#08785d }
 .toggle input:checked::before { transform:translateX(15px) }
+#closePopup { display:grid; place-items:center; width:30px; height:30px; padding:0;
+  margin-left:4px; margin-right:-5px; color:var(--muted) }
+#closePopup:hover,#closePopup:focus-visible { color:var(--fg) }
 .current { background:var(--panel); padding:10px 16px 12px; border-bottom:1px solid var(--line) }
 #current strong { max-width:150px }
 #current .sub { flex-shrink:0 }

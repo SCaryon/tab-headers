@@ -186,8 +186,45 @@ function finishEdit() {
     }
   }).catch(err => status(err.message,"warning"));
 }
-window.addEventListener("pagehide",finishEdit);
-document.addEventListener("visibilitychange", () => { if (document.hidden) finishEdit(); });
+
+// Closing the toolbar UI must not change the tab's binding. Each edit has
+// already sent its save to the worker, which also handles an early teardown.
+let closing = false;
+let focusCheck;
+function closePopup() {
+  if (closing) return;
+  closing = true;
+  clearTimeout(focusCheck);
+  finishEdit();
+  window.close();
+}
+
+// Chrome may report WINDOW_ID_NONE while the toolbar hands focus to its
+// popup on macOS. Let that transition finish before dismissing the editor.
+function checkFocus() {
+  clearTimeout(focusCheck);
+  focusCheck = setTimeout(() => {
+    if (!document.hasFocus()) closePopup();
+  }, 100);
+}
+
+$("closePopup").onclick = closePopup;
+window.addEventListener("pagehide", finishEdit);
+document.addEventListener("visibilitychange", () => {
+  // An occluded popup can be marked hidden while the editor still has focus.
+  if (document.hidden) finishEdit();
+});
+window.addEventListener("focus", () => clearTimeout(focusCheck));
+window.addEventListener("blur", event => {
+  if (event.target === window) checkFocus();
+});
+chrome.windows.onFocusChanged.addListener(windowId => {
+  if (windowId === chrome.windows.WINDOW_ID_NONE) checkFocus();
+  else if (tab && windowId !== tab.windowId) closePopup();
+});
+chrome.tabs.onActivated.addListener(({windowId,tabId}) => {
+  if (tab && windowId === tab.windowId && tabId !== tab.id) closePopup();
+});
 
 function accept(result) {
   data = result;
@@ -305,7 +342,7 @@ function showBindings(list) {
       }));
     }
     controls.append(action("跳转","link",async()=>{
-      try { await send("focus",{targetId:source.id}); window.close(); }
+      try { await send("focus",{targetId:source.id}); closePopup(); }
       catch (err) { status(err.message,"warning"); }
     }),action("解除","tiny quiet",()=>ask("解除其他标签页的绑定？",host+" · #"+source.id+" 的本页配置将被清除。常用组合不变。","解除",
       ()=>mutate("unbind",{targetId:source.id},"已解除目标页绑定"))));
